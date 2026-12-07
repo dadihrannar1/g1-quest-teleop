@@ -1,0 +1,75 @@
+# Teleop host for the G1's own PC2 (Jetson Orin NX, aarch64), so nothing needs a cable to
+# the robot: arm commands, hand bridge and camera all stay on the robot's internal network,
+# and only the Quest talks over Wi-Fi. Build ON PC2 (native arm64):
+#   docker build -f Dockerfile.pc2 -t quest-teleop:7e5026e .
+# Same versions and steps as ./Dockerfile, except for packages that have no aarch64 wheels
+# on PyPI, which come from conda-forge instead:
+#   cyclonedds   C library 0.10.5; the Python binding (0.10.2) is compiled against it
+#   pyqt         instead of pip PyQt5 (inspire_sdkpy imports Qt)
+#   nlopt        instead of pip nlopt (dex-retargeting)
+FROM condaforge/miniforge3:24.11.3-0
+
+ARG XR_TELEOP_COMMIT=7e5026e
+ARG UNITREE_SDK2_PY_COMMIT=814556d
+ARG INSPIRE_HAND_WS_COMMIT=fc754900caaaa82c9b59fb12c1b79ebfd1c1a0e7
+
+# build-essential: compiles the cyclonedds Python binding. The rest: runtime libs for
+# opencv-python and Qt, as in ./Dockerfile.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git build-essential libgl1 libglib2.0-0 \
+                    libfontconfig1 libfreetype6 libxkbcommon0 libegl1 libdbus-1-3 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN mamba create -y -n tv -c conda-forge python=3.10 pinocchio=3.1.0 numpy=1.26.4 libjpeg-turbo \
+        "cyclonedds=0.10.5" "pyqt=5.15" "nlopt>=2.6.1,<2.8" \
+ && mamba clean -afy
+ENV PATH=/opt/conda/envs/tv/bin:$PATH \
+    CYCLONEDDS_HOME=/opt/conda/envs/tv
+
+RUN printf 'numpy==1.26.4\nparams-proto==2.13.2\n' > /opt/pip-constraints.txt
+ENV PIP_CONSTRAINT=/opt/pip-constraints.txt PIP_NO_CACHE_DIR=1
+
+RUN git clone https://github.com/unitreerobotics/xr_teleoperate.git /opt/xr_teleoperate \
+ && cd /opt/xr_teleoperate \
+ && git checkout ${XR_TELEOP_COMMIT} \
+ && git submodule update --init
+
+WORKDIR /opt/xr_teleoperate/teleop
+RUN cd teleimager && pip install -e . \
+ && cd ../televuer && pip install -e .
+
+# PyPI's torch 2.3.0 aarch64 wheel is the CPU build. nlopt is already in the conda env.
+RUN pip install torch==2.3.0 \
+ && cd robot_control/dex-retargeting && pip install -e . --no-deps \
+ && pip install "pytransform3d>=3.5.0" "trimesh>=4.4.0" "anytree>=2.12.0" "pyyaml>=6.0.0" "lxml>=5.2.2" \
+ && pip install -r /opt/xr_teleoperate/requirements.txt
+
+RUN git clone https://github.com/unitreerobotics/unitree_sdk2_python.git /opt/unitree_sdk2_python \
+ && cd /opt/unitree_sdk2_python \
+ && git checkout ${UNITREE_SDK2_PY_COMMIT} \
+ && pip install -e .
+
+RUN mkdir /opt/inspire_hand_ws && cd /opt/inspire_hand_ws \
+ && git init -q && git remote add origin https://github.com/NaCl-1374/inspire_hand_ws.git \
+ && git fetch -q --depth 1 origin ${INSPIRE_HAND_WS_COMMIT} && git checkout -q FETCH_HEAD \
+ && rm -f venv_x86.tar.xz \
+ && cd inspire_hand_sdk && pip install -e . --no-deps \
+ && pip install "pymodbus==3.6.9" pyserial pyqtgraph colorcet
+
+RUN python -c "import pinocchio, casadi; from pinocchio import casadi as cpin; \
+import dex_retargeting, nlopt, televuer, unitree_sdk2py, cyclonedds, sshkeyboard, rerun, meshcat, torch; \
+from teleimager.client import TeleImageClient; \
+from inspire_sdkpy import inspire_dds, inspire_sdk, inspire_hand_defaut; \
+print('imports ok: pinocchio', pinocchio.__version__, 'torch', torch.__version__)"
+
+RUN chmod -R a+rwX /opt/xr_teleoperate/teleop
+ENV HOME=/tmp \
+    XR_TELEOP_CERT=/certs/cert.pem \
+    XR_TELEOP_KEY=/certs/key.pem
+
+COPY inspire_hands.py hand_test.py /opt/quest_teleop/
+COPY patches/ /opt/quest_teleop/patches/
+RUN cd /opt/xr_teleoperate && for p in /opt/quest_teleop/patches/*.patch; do git apply "$p" || exit 1; done \
+ && python -c "import ast; [ast.parse(open(f).read()) for f in ('teleop/robot_control/robot_arm.py', 'teleop/teleop_hand_and_arm.py')]"
+
+ENTRYPOINT ["python", "teleop_hand_and_arm.py"]

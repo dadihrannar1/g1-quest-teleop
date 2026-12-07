@@ -1,0 +1,5 @@
+# Keep the TLS key and recordings out of the build context.
+certs
+data
+# Code copy for reading only (README "Reading the code"); 400 MB the build doesn't need.
+source

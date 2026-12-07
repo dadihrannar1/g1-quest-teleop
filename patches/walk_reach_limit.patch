@@ -1,0 +1,33 @@
+diff --git a/teleop/teleop_hand_and_arm.py b/teleop/teleop_hand_and_arm.py
+index 9496054..103bee2 100644
+--- a/teleop/teleop_hand_and_arm.py
++++ b/teleop/teleop_hand_and_arm.py
+@@ -146,7 +146,12 @@ if __name__ == '__main__':
+                                      )
+         
+         # motion mode (G1: Regular mode R1+X, not Running mode R2+A)
++        # [quest_teleop] forward reach limit for the hand targets in walk mode (metres, pelvis frame;
++        # initial pose is ~0.25, arms straight out ~0.40). 0 disables it.
++        WALK_MAX_REACH = float(os.environ.get("ARM_MAX_REACH", "0.32"))
+         if args.motion:
++            logger_mp.info(f"[quest_teleop] walk mode: hand reach limited to {WALK_MAX_REACH} m forward"
++                           if WALK_MAX_REACH > 0 else "[quest_teleop] walk mode: no reach limit")
+             if args.input_mode == "controller":
+                 loco_wrapper = LocoClientWrapper()
+         else:
+@@ -371,7 +376,14 @@ if __name__ == '__main__':
+ 
+             # solve ik using motor data and wrist pose, then use ik results to control arms.
+             time_ik_start = time.time()
+-            sol_q, sol_tauff  = arm_ik.solve_ik(tele_data.left_wrist_pose, tele_data.right_wrist_pose, current_lr_arm_q, current_lr_arm_dq)
++            left_wrist_target, right_wrist_target = tele_data.left_wrist_pose, tele_data.right_wrist_pose
++            if args.motion and WALK_MAX_REACH > 0:
++                # [quest_teleop] walk mode: heavy hands held far forward tip the robot over, so cap how
++                # far forward (x, pelvis frame) the hand targets may go. ARM_MAX_REACH=0 disables this.
++                left_wrist_target, right_wrist_target = left_wrist_target.copy(), right_wrist_target.copy()
++                left_wrist_target[0, 3] = min(left_wrist_target[0, 3], WALK_MAX_REACH)
++                right_wrist_target[0, 3] = min(right_wrist_target[0, 3], WALK_MAX_REACH)
++            sol_q, sol_tauff  = arm_ik.solve_ik(left_wrist_target, right_wrist_target, current_lr_arm_q, current_lr_arm_dq)
+             time_ik_end = time.time()
+             logger_mp.debug(f"ik:\t{round(time_ik_end - time_ik_start, 6)}")
+             arm_ctrl.ctrl_dual_arm(sol_q, sol_tauff)

@@ -1,0 +1,110 @@
+diff --git a/teleop/robot_control/robot_arm.py b/teleop/robot_control/robot_arm.py
+index 8530375..74912cb 100644
+--- a/teleop/robot_control/robot_arm.py
++++ b/teleop/robot_control/robot_arm.py
+@@ -1,4 +1,5 @@
+ import numpy as np
++import os
+ import threading
+ import time
+ from enum import IntEnum
+@@ -121,6 +122,18 @@ class G1_29_ArmController:
+         self.all_motor_q = self.get_current_motor_q()
+         logger_mp.debug(f"Current all body motor state q:\n{self.all_motor_q} \n")
+         logger_mp.debug(f"Current two arms motor state q:\n{self.get_current_dual_arm_q()}\n")
++
++        # [quest_teleop] gentle start, see _gentle_clip. ARM_GENTLE_START=0 restores upstream.
++        self._gentle = os.environ.get("ARM_GENTLE_START", "1") != "0"
++        self._gentle_slow = float(os.environ.get("ARM_SLOW_SPEED", "0.5"))   # rad/s during the slow phase
++        self._gentle_slow_s = float(os.environ.get("ARM_SLOW_TIME", "3.0"))  # s spent at the slow speed
++        self._gentle_ramp_s = float(os.environ.get("ARM_RAMP_TIME", "3.0"))  # s to ramp up to arm_velocity_limit
++        self._gentle_max_lead = 0.12  # rad; equals upstream's per-step clip at 30 rad/s and 250 Hz
++        self._gentle_tracking = False
++        self._gentle_restart()
++        if self._gentle:
++            logger_mp.info(f"[quest_teleop] gentle start: {self._gentle_slow} rad/s for {self._gentle_slow_s} s, "
++                           f"then ramp to {self.arm_velocity_limit} rad/s over {self._gentle_ramp_s} s")
+         logger_mp.info("Lock all joints except two arms...")
+ 
+         arm_indices = set(member.value for member in G1_29_JointArmIndex)
+@@ -171,6 +184,28 @@ class G1_29_ArmController:
+         cliped_arm_q_target = current_q + delta / max(motion_scale, 1.0)
+         return cliped_arm_q_target
+ 
++    def _gentle_restart(self):
++        '''[quest_teleop] Start a new slow phase from the arms' measured pose.'''
++        self._gentle_cmd = self.get_current_dual_arm_q()
++        self._gentle_t0 = time.time()
++
++    def _gentle_clip(self, target_q):
++        '''[quest_teleop] Step the command toward target_q at a speed that starts at ARM_SLOW_SPEED and
++        ramps up to arm_velocity_limit. Unlike clip_arm_q_target, the step is taken from the previous
++        command, not the measured angle, so a slowly moving arm still builds enough position error to
++        hold itself against gravity. The command is kept within _gentle_max_lead of the measured angle,
++        so a blocked arm is pushed no harder than upstream's clip would push it.'''
++        t = time.time() - self._gentle_t0
++        frac = min(1.0, max(0.0, (t - self._gentle_slow_s) / max(self._gentle_ramp_s, 1e-6)))
++        v = self._gentle_slow + (self.arm_velocity_limit - self._gentle_slow) * frac
++        delta = target_q - self._gentle_cmd
++        motion_scale = np.max(np.abs(delta)) / (v * self.control_dt)
++        cmd = self._gentle_cmd + delta / max(motion_scale, 1.0)
++        measured = self.get_current_dual_arm_q()
++        cmd = np.clip(cmd, measured - self._gentle_max_lead, measured + self._gentle_max_lead)
++        self._gentle_cmd = cmd
++        return cmd
++
+     def _ctrl_motor_state(self):
+         if self.motion_mode:
+             self.msg.motor_cmd[G1_29_JointIndex.kNotUsedJoint0].q = 1.0;
+@@ -184,6 +219,8 @@ class G1_29_ArmController:
+ 
+             if self.simulation_mode:
+                 cliped_arm_q_target = arm_q_target
++            elif self._gentle:
++                cliped_arm_q_target = self._gentle_clip(arm_q_target)
+             else:
+                 cliped_arm_q_target = self.clip_arm_q_target(arm_q_target, velocity_limit = self.arm_velocity_limit)
+ 
+@@ -204,6 +241,11 @@ class G1_29_ArmController:
+ 
+     def ctrl_dual_arm(self, q_target, tauff_target):
+         '''Set control target values q & tau of the left and right arm motors.'''
++        if self._gentle and not self._gentle_tracking:
++            # [quest_teleop] first tracking command (after 'r'): begin a new slow phase
++            self._gentle_tracking = True
++            self._gentle_restart()
++            logger_mp.info("[quest_teleop] tracking started: arms move slowly for the first seconds")
+         with self.ctrl_lock:
+             self.q_target = q_target
+             self.tauff_target = tauff_target
+@@ -230,6 +272,10 @@ class G1_29_ArmController:
+         '''Move both the left and right arms of the robot to their home position by setting the target joint angles (q) and torques (tau) to zero.'''
+         logger_mp.info("[G1_29_ArmController] ctrl_dual_arm_go_home start...")
+         max_attempts = 100
++        if self._gentle:
++            # [quest_teleop] go home slowly too; the slow return can take longer than upstream's 5 s
++            self._gentle_restart()
++            max_attempts = 200
+         current_attempts = 0
+         with self.ctrl_lock:
+             self.q_target = np.zeros(14)
+@@ -246,6 +292,19 @@ class G1_29_ArmController:
+                 break
+             current_attempts += 1
+             time.sleep(0.05)
++        else:
++            # [quest_teleop] upstream times out silently; say which joint stayed away from home
++            err = np.abs(self.get_current_dual_arm_q())
++            j = int(np.argmax(err))
++            logger_mp.warning(f"[quest_teleop] go-home timed out: {list(G1_29_JointArmIndex)[j].name} is "
++                              f"{err[j]:.3f} rad from home (tolerance {tolerance}); exiting anyway")
++            if self.motion_mode:
++                # [quest_teleop] still hand the arms back to Unitree's controller smoothly (upstream skips
++                # this blend on a timeout, so the handover would be abrupt while the robot balances itself)
++                for weight in np.linspace(1, 0, num=101):
++                    self.msg.motor_cmd[G1_29_JointIndex.kNotUsedJoint0].q = weight;
++                    time.sleep(0.02)
++                logger_mp.info("[quest_teleop] arms handed back to the motion controller")
+ 
+     def set_arm_velocity_limit(self, velocity_limit = 30.0):
+         '''Set the arm joint velocity limit in radians per second.'''
